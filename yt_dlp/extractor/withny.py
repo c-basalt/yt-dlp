@@ -11,7 +11,6 @@ from ..utils import (
     UserNotLive,
     clean_html,
     int_or_none,
-    jwt_decode_hs256,
     parse_iso8601,
     traverse_obj,
     url_or_none,
@@ -134,37 +133,38 @@ class WithnyLiveIE(WithnyBaseIE):
         if (live_status := channel_data['ivsChannel']['state']) != 'live':
             raise UserNotLive(f'Channel is not live: {live_status}')
 
-        token = traverse_obj(self._search_next_seg('session', webpage, user_id), (
-            ..., 'accessToken', {str}, any))
-        if not token or not traverse_obj(token, ({jwt_decode_hs256}, 'exp', {int})):
+        if not self._get_cookies(url).get('__Secure-next-auth.session-token'):
             self.raise_login_required()
 
         ws = self._request_webpage(Request(
-            'wss://api.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
-            query={'uuid': channel_id, 'token': token, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
+            'wss://www.withny.fun/socket.io/',
+            headers={'Origin': 'https://www.withny.fun'},
+            query={'uuid': channel_id, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
             user_id, note='Fetching stream info via WebSocket')
         ws.send('40/channels,{"sessionID":"%s"}' % ''.join(random.choices('0123456789abcdef', k=16)))
 
         timeout_limit = time.monotonic() + 120
-        while msg := ws.recv():
-            if time.monotonic() > timeout_limit:
-                raise ExtractorError('Failed to get stream info')
-            if isinstance(msg, str):
-                if 'token is invalid' in msg or 'Forbidden' in msg:
-                    self.raise_login_required(f'Invalid login info: {msg}')
-                if msg.startswith('42/channels,["stream"'):
-                    stream_data = json.loads(msg.split(',', maxsplit=1)[1])[1]
-                    break
-                elif msg == '2':
-                    ws.send('3')  # heartbeat
-                elif 'changeNumOfStandby' in msg:
-                    raise UserNotLive
-                elif 'streamStart' in msg:
-                    return self._real_extract(url)
+        try:
+            while msg := ws.recv():
+                if time.monotonic() > timeout_limit:
+                    raise ExtractorError('Failed to get stream info')
+                if isinstance(msg, str):
+                    if 'token is invalid' in msg or 'Forbidden' in msg:
+                        self.raise_login_required(f'Invalid login info: {msg}')
+                    if msg.startswith('42/channels,["stream"'):
+                        stream_data = json.loads(msg.split(',', maxsplit=1)[1])[1]
+                        break
+                    elif msg == '2':
+                        ws.send('3')  # heartbeat
+                    elif 'changeNumOfStandby' in msg:
+                        raise UserNotLive
+                    elif 'streamStart' in msg:
+                        return self._real_extract(url)
+        finally:
+            ws.close()
 
         stream_id = stream_data['uuid']
-        m3u8_url = self._download_json(f'https://www.withny.fun/api/streams/{stream_id}/playback-url', user_id,
-                                       headers={'Authorization': f'Bearer {token}'})
+        m3u8_url = self._download_json(f'https://www.withny.fun/api/streams/{stream_id}/playback-url', user_id)
         m3u8_headers = {'referer': 'https://www.withny.fun/', 'origin': 'https://www.withny.fun'}
 
         return {
